@@ -1,0 +1,182 @@
+# Pipeline du laboratoire SBOM Sentinel - Langflow (Python).
+# Les images restent dans le registre PRIVÉ du projet. Rien n'est publié ailleurs.
+# Tous les tests s'exécutent dans l'image construite : ils valident les versions réellement installées.
+# Le build (image volumineuse, environ 2 Go) prend plusieurs minutes.
+
+stages:
+  - validate
+  - build
+  - unit-tests
+  - integration-tests
+  - regression-tests
+  - container-tests
+  - sbom-generation
+  - security-verification
+  - artifacts
+
+variables:
+  APP_IMAGE: "$CI_REGISTRY_IMAGE/app:$CI_COMMIT_SHA"
+  SBOM_FILE: "sbom-output/sbom-langflow-cdx.json"
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+# Image applicative, application lancée en arrière-plan (Langflow en boucle locale + page), journal capturé.
+.avec-app:
+  image:
+    name: $APP_IMAGE
+    entrypoint: [""]
+  variables:
+    BASE_URL: "http://localhost:8080"
+    APP_LOG: "/tmp/app.log"
+    PYTHONDONTWRITEBYTECODE: "1"
+  before_script:
+    - (python -m labapp > "$APP_LOG" 2>&1 &)
+
+validate:
+  stage: validate
+  image: alpine:3
+  script:
+    - apk add --no-cache bash
+    - for f in Dockerfile .gitlab-ci.yml VERSION requirements.in requirements.txt src/labapp/__main__.py; do test -f "$f" || { echo "Manquant $f"; exit 1; }; done
+    - for s in scripts/*.sh; do bash -n "$s"; done
+
+build-image:
+  stage: build
+  image:
+    name: gcr.io/kaniko-project/executor:debug
+    entrypoint: [""]
+  script:
+    - mkdir -p /kaniko/.docker
+    - echo "{\"auths\":{\"$CI_REGISTRY\":{\"auth\":\"$(printf '%s:%s' "$CI_REGISTRY_USER" "$CI_REGISTRY_PASSWORD" | base64 | tr -d '\n')\"}}}" > /kaniko/.docker/config.json
+    - /kaniko/executor --context "$CI_PROJECT_DIR" --dockerfile "$CI_PROJECT_DIR/Dockerfile" --destination "$APP_IMAGE"
+
+# Pas de démarrage de l'application : les tests unitaires n'ont pas besoin de Langflow.
+tests-unitaires:
+  stage: unit-tests
+  needs: [build-image]
+  image:
+    name: $APP_IMAGE
+    entrypoint: [""]
+  variables:
+    PYTHONDONTWRITEBYTECODE: "1"
+  script:
+    - python --version
+    - python -m unittest discover -s tests/unit -v
+
+integration-http:
+  extends: .avec-app
+  stage: integration-tests
+  needs: [build-image]
+  script:
+    - python -m unittest discover -s tests/regression -k test_health -k test_version_coherente -v
+
+non-regression-html:
+  extends: .avec-app
+  stage: regression-tests
+  needs: [build-image]
+  script:
+    - python -m unittest discover -s tests/regression -v
+
+verification-etat-vulnerable:
+  extends: .avec-app
+  stage: container-tests
+  needs: [build-image]
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH || $CI_COMMIT_TAG
+  script:
+    - python scripts/verify-state.py vulnerable
+
+verification-remediation:
+  extends: .avec-app
+  stage: container-tests
+  needs: [build-image]
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH || $CI_COMMIT_TAG
+      allow_failure: true   # Attendu en échec sur main : l'état vulnérable n'est pas corrigé.
+    - when: on_success
+  script:
+    - python scripts/verify-state.py remediated
+
+sbom:
+  stage: sbom-generation
+  needs: [build-image]
+  image:
+    name: anchore/syft:debug   # l'image latest est sans shell
+    entrypoint: [""]
+  variables:
+    SYFT_REGISTRY_AUTH_AUTHORITY: "$CI_REGISTRY"
+    SYFT_REGISTRY_AUTH_USERNAME: "$CI_REGISTRY_USER"
+    SYFT_REGISTRY_AUTH_PASSWORD: "$CI_REGISTRY_PASSWORD"
+  before_script:
+    - VERSION="${CI_COMMIT_TAG:-$(cat VERSION)}"
+  script:
+    - mkdir -p sbom-output
+    - /syft "registry:$APP_IMAGE" -o "cyclonedx-json=sbom-output/sbom-langflow-${VERSION}-${CI_COMMIT_SHORT_SHA}.cdx.json"
+    - cp "sbom-output/sbom-langflow-${VERSION}-${CI_COMMIT_SHORT_SHA}.cdx.json" "$SBOM_FILE"
+  artifacts:
+    name: "sbom-langflow-$CI_COMMIT_SHORT_SHA"
+    paths:
+      - sbom-output/
+    reports:
+      cyclonedx:
+        - sbom-output/sbom-langflow-*.cdx.json
+    expire_in: 90 days
+
+verification-sbom:
+  stage: security-verification
+  needs: [sbom]
+  image: alpine:3
+  before_script:
+    - apk add --no-cache bash coreutils
+  script:
+    - |
+      if [ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ] || [ -n "$CI_COMMIT_TAG" ]; then MODE=vulnerable; else MODE=remediated; fi
+      bash scripts/verify-sbom.sh "$SBOM_FILE" "$MODE"
+
+conservation-artefacts:
+  stage: artifacts
+  needs: [sbom]
+  image: alpine:3
+  script:
+    - ls -l sbom-output/
+  artifacts:
+    paths:
+      - sbom-output/
+    expire_in: 365 days
+
+# Sur un tag : attache le SBOM à la release GitLab (la crée si elle n'existe pas).
+# Authentification : jeton de job, ou variable CI optionnelle RELEASE_TOKEN (jeton de projet, scope api)
+# si le jeton de job n'a pas le droit de modifier les releases.
+release-sbom:
+  stage: artifacts
+  needs: [sbom, verification-sbom]
+  rules:
+    - if: $CI_COMMIT_TAG
+  image: registry.gitlab.com/gitlab-org/release-cli:latest
+  script:
+    - |
+      apk add --no-cache -q curl
+      FILE="$(ls sbom-output/sbom-langflow-"${CI_COMMIT_TAG}"-*.cdx.json | head -1)"
+      NAME="SBOM CycloneDX $(basename "$FILE")"
+      URL="${CI_PROJECT_URL}/-/jobs/${CI_JOB_ID}/artifacts/file/${FILE}"
+      if [ -n "$RELEASE_TOKEN" ]; then H="PRIVATE-TOKEN: $RELEASE_TOKEN"; else H="JOB-TOKEN: $CI_JOB_TOKEN"; fi
+      TAG_ENC="$(printf %s "$CI_COMMIT_TAG" | sed 's/\//%2F/g')"
+      API="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/releases"
+      CODE="$(curl -s -o /dev/null -w '%{http_code}' --header "$H" "$API/$TAG_ENC")"
+      if [ "$CODE" = 200 ]; then
+        echo "Release existante : ajout du SBOM"
+        curl --fail-with-body -sS -X POST --header "$H" --data-urlencode "name=$NAME" --data-urlencode "url=$URL" --data-urlencode "link_type=other" "$API/$TAG_ENC/assets/links"
+      else
+        echo "Création de la release"
+        release-cli create --name "Release $CI_COMMIT_TAG" --tag-name "$CI_COMMIT_TAG" --description "SBOM CycloneDX de la version $CI_COMMIT_TAG" --assets-link "{\"name\":\"$NAME\",\"url\":\"$URL\",\"link_type\":\"other\"}"
+      fi
+  artifacts:
+    paths:
+      - sbom-output/
+    expire_in: never

@@ -1,0 +1,9 @@
+.git
+.gitlab-ci.yml
+tests
+scripts
+sbom
+docs
+*.md
+__pycache__
+*.pyc

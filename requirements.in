@@ -1,0 +1,3 @@
+# Dépendances directes. Le fichier de verrouillage requirements.txt s'en déduit :
+#   uv pip compile requirements.in --python-version 3.11 --no-annotate -o requirements.txt
+langflow==1.2.0
